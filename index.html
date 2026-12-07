@@ -244,7 +244,7 @@ table.al-table tr:nth-child(even) td{ background:#fbf9f3; }
 .tabs{
   display:flex; flex-direction:row; flex-wrap:wrap; gap:8px; width:100%; flex:0 0 auto;
   padding:14px clamp(16px,3vw,40px); border-bottom:1.5px solid var(--line);
-  position:sticky; top:0; z-index:5; background:var(--paper);
+  position:sticky; top:var(--ticker-h); z-index:5; background:var(--paper);
 }
 .tab-btn{
   font-family:'Times New Roman', Times, serif; font-weight:600; font-size:12.5px; color:#fff;
@@ -806,6 +806,31 @@ tr:hover td{background:#faf8f1;}
   0%{ opacity:1; visibility:visible; }
   100%{ opacity:0; visibility:hidden; pointer-events:none; }
 }
+
+/* ---- Top scrolling ticker: one message per entered key sheet ---- */
+:root{ --ticker-h:34px; }
+body{ padding-top:var(--ticker-h); }
+#keyTicker{
+  position:fixed; top:0; left:0; right:0; height:var(--ticker-h); z-index:9000;
+  background:linear-gradient(90deg,#101a2e,#182647); color:#fff;
+  border-bottom:2px solid #c69a45; overflow:hidden; display:flex; align-items:center;
+  font:600 13px/1 Inter,Arial,sans-serif;
+}
+#keyTicker .kt-label{
+  flex:0 0 auto; height:100%; display:flex; align-items:center; padding:0 12px;
+  background:#c69a45; color:#101a2e; font-weight:800; letter-spacing:.04em; text-transform:uppercase; font-size:11px;
+  position:relative; z-index:2; box-shadow:4px 0 8px rgba(0,0,0,.25);
+}
+#keyTicker .kt-view{ flex:1 1 auto; overflow:hidden; height:100%; display:flex; align-items:center; }
+#keyTicker .kt-track{ display:inline-flex; white-space:nowrap; will-change:transform; animation:ktScroll 30s linear infinite; }
+#keyTicker:hover .kt-track{ animation-play-state:paused; }
+#keyTicker .kt-item{ padding:0 28px; position:relative; }
+#keyTicker .kt-item::after{ content:"\25C6"; position:absolute; right:-6px; color:#c69a45; font-size:10px; }
+#keyTicker .kt-item b{ color:#e8c67e; font-weight:800; }
+#keyTicker .kt-item em{ font-style:normal; color:#8fd6a8; }
+#keyTicker .kt-item i{ font-style:normal; color:#f2b46b; }
+@keyframes ktScroll{ from{ transform:translateX(0); } to{ transform:translateX(-50%); } }
+@media print{ #keyTicker{ display:none !important; } body{ padding-top:0 !important; } }
 </style>
 </head>
 <body>
@@ -880,6 +905,8 @@ tr:hover td{background:#faf8f1;}
   setTimeout(function(){ if (splash) splash.remove(); }, 4500);
 })();
 </script>
+
+<div id="keyTicker" role="marquee" aria-live="off"><div class="kt-label">Key sheets</div><div class="kt-view"><div class="kt-track" id="ktTrack"><span class="kt-item">Loading key sheet updates…</span></div></div></div>
 
 <div class="masthead">
   <div class="bubble-row">
@@ -2393,7 +2420,17 @@ async function saveKeyToSupabase(){
   // scheme, programme/date) so that anyone loading this test code — even on
   // a browser that has never had Exam Setup filled in — gets a matching
   // subject/question layout, not just the raw answer letters.
+  window._ktEnteredAt = window._ktEnteredAt || {};
+  const ktId = programmeId(testCode);
+  if(!window._ktEnteredAt[ktId]){
+    try{
+      const prev = await loadKeyFromSupabase(testCode);
+      const pe = prev && prev.key_data && prev.key_data.enteredAt;
+      window._ktEnteredAt[ktId] = pe || new Date().toISOString();
+    }catch(e){ window._ktEnteredAt[ktId] = new Date().toISOString(); }
+  }
   const payload = {
+    enteredAt: window._ktEnteredAt[ktId],
     key: state.key,
     config: {
       programme: state.config.programme,
@@ -2418,6 +2455,7 @@ async function saveKeyToSupabase(){
       const dateNote = state.config.date ? '' : ' — note: no exam date is set in Exam Setup, so none was saved with this key.';
       setSupabaseStatus(`Key sheet for "${testCode}" saved to Supabase.${dateNote}`, !dateNote);
       refreshSavedKeyPicker(); refreshDataProgrammePicker(); refreshKeyProgrammePicker();
+      if(typeof refreshKeyTicker === 'function') refreshKeyTicker();
     }
   }catch(e){ console.warn('Supabase save failed', e); setSupabaseStatus('Key saved locally — Supabase sync failed.', false); }
 }
@@ -5977,6 +6015,90 @@ document.getElementById('btnPrintInternalSummary').addEventListener('click', ()=
 
 init();
 
+/* ==================================================================
+   TOP TICKER — scrolls one message for every key sheet that has a key
+   entered (read live from Supabase `answer_keys`):
+   "PROGRAMME_TESTCODE_DD.MM.YYYY key is entried at DD-MM-YYYY, h:mm AM"
+   First entry shows "key is entried at ..."; after any later change it shows "key is modified at ..." instead. Times are IST.
+   Refreshes on load, after every key save, and every 60 seconds.
+   ================================================================== */
+function ktStamp(iso){
+  const d = new Date(iso);
+  if(isNaN(d)) return '';
+  const s = d.toLocaleString('en-GB', {timeZone:'Asia/Kolkata', day:'2-digit', month:'2-digit', year:'numeric', hour:'numeric', minute:'2-digit', hour12:true});
+  return s.replace(/\//g,'-').replace(/\b(am|pm)\b/i, m=>m.toUpperCase());
+}
+function ktExamDate(d){
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(d || '');
+  return m ? `${m[3]}.${m[2]}.${m[1]}` : '';
+}
+function ktEsc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function ktSetItems(items){
+  const track = document.getElementById('ktTrack');
+  if(!track) return;
+  const html = items.map(h=>`<span class="kt-item">${h}</span>`).join('');
+  track.innerHTML = html + html; // doubled so the loop is seamless
+  const chars = items.join('').replace(/<[^>]*>/g,'').length;
+  track.style.animationDuration = Math.max(14, Math.round(chars * 0.085)) + 's';
+}
+async function refreshKeyTicker(){
+  if(!supabaseReady()){ ktSetItems(['Not connected to Supabase — key sheet updates unavailable.']); return; }
+  try{
+    const { data, error } = await supa.from(SUPABASE_TABLE)
+      .select('test_code,programme,key_data,updated_at')
+      .order('updated_at', { ascending:false });
+    if(error) throw error;
+    // Rows saved before the first-entry time was stored have no enteredAt,
+    // so fall back to the shared activity log: the first save/edit logged
+    // AFTER the last time that test code was deleted (a re-created sheet
+    // must not inherit an older, deleted sheet's history).
+    const lastDelete = {}, firstLogged = {};
+    try{
+      const lg = await supa.from(ACTIVITY_LOG_TABLE)
+        .select('test_code,action,detail,created_at')
+        .in('action', ['save','edit','delete'])
+        .order('created_at', { ascending:true });
+      if(!lg.error){
+        const rows = lg.data || [];
+        rows.filter(r=>r.action === 'delete').forEach(r=>{
+          const m = /"([^"]+)"/.exec(r.detail || '');
+          if(m) lastDelete[programmeId(m[1])] = r.created_at;
+        });
+        rows.filter(r=>r.action !== 'delete').forEach(r=>{
+          const k = programmeId(r.test_code);
+          if(!k || firstLogged[k]) return;
+          if(lastDelete[k] && new Date(r.created_at) <= new Date(lastDelete[k])) return;
+          firstLogged[k] = r.created_at;
+        });
+      }
+    }catch(e){ console.warn('Key ticker: activity log unavailable', e); }
+    const items = [];
+    (data || []).forEach(row=>{
+      const id = programmeId(row.test_code);
+      if(!id || id === 'UNSET') return;
+      const { key, config } = unpackKeyPayload(row.key_data, row.programme);
+      if(!keyFilledCount(key)) return; // only sheets that actually have a key entered
+      const programme = (config && config.programme) || row.programme || '';
+      const examDate = ktExamDate(config && config.date);
+      const name = [programme, row.test_code, examDate].filter(Boolean).join('_');
+      const storedEntered = row.key_data && row.key_data.enteredAt;
+      let enteredIso = storedEntered || firstLogged[id] || row.updated_at;
+      if(new Date(enteredIso) > new Date(row.updated_at)) enteredIso = row.updated_at;
+      // First time = "entried at". Once changed later = "modified at" (replaces it).
+      const modified = new Date(row.updated_at) - new Date(enteredIso) > 10*60*1000;
+      items.push(modified
+        ? `<b>${ktEsc(name)}</b> key is <i>modified at ${ktEsc(ktStamp(row.updated_at))}</i>`
+        : `<b>${ktEsc(name)}</b> key is entried at <em>${ktEsc(ktStamp(enteredIso))}</em>`);
+    });
+    ktSetItems(items.length ? items : ['No key sheets entered yet.']);
+  }catch(e){
+    console.warn('Key ticker could not load', e);
+    ktSetItems(['Could not load key sheet updates.']);
+  }
+}
+refreshKeyTicker();
+setInterval(refreshKeyTicker, 60000);
+
 </script>
 <footer style="max-width:1100px;margin:24px auto;padding:16px 20px;text-align:center;font:13px/1.6 Inter,Arial,sans-serif;color:#555;">
   <strong>Narayana Medical Academy - OMR Evaluation Result</strong><br>
@@ -5984,3 +6106,4 @@ init();
 </footer>
 </body>
 </html>
+
