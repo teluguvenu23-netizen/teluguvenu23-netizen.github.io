@@ -808,14 +808,19 @@ tr:hover td{background:#faf8f1;}
 }
 
 /* ---- Top scrolling ticker: one message per entered key sheet ---- */
-:root{ --ticker-h:34px; }
+:root{ --ticker-h:68px; --ticker-row:34px; }
 body{ padding-top:var(--ticker-h); }
 #keyTicker{
   position:fixed; top:0; left:0; right:0; height:var(--ticker-h); z-index:9000;
   background:linear-gradient(90deg,#101a2e,#182647); color:#fff;
-  border-bottom:2px solid #c69a45; overflow:hidden; display:flex; align-items:center;
+  border-bottom:2px solid #c69a45; overflow:hidden; display:flex; flex-direction:column;
   font:600 13px/1 Inter,Arial,sans-serif;
 }
+#keyTicker .kt-row{ flex:0 0 var(--ticker-row); height:var(--ticker-row); display:flex; align-items:center; overflow:hidden; }
+#keyTicker .kt-row + .kt-row{ border-top:1px solid rgba(198,154,69,.45); }
+#keyTicker .kt-row.kt-mod .kt-label{ background:#f2b46b; }
+#keyTicker .kt-row.kt-ent .kt-label{ background:#8fd6a8; }
+#keyTicker .kt-label{ min-width:112px; justify-content:center; }
 #keyTicker .kt-label{
   flex:0 0 auto; height:100%; display:flex; align-items:center; padding:0 12px;
   background:#c69a45; color:#101a2e; font-weight:800; letter-spacing:.04em; text-transform:uppercase; font-size:11px;
@@ -906,7 +911,10 @@ body{ padding-top:var(--ticker-h); }
 })();
 </script>
 
-<div id="keyTicker" role="marquee" aria-live="off"><div class="kt-label">Key sheets</div><div class="kt-view"><div class="kt-track" id="ktTrack"><span class="kt-item">Loading key sheet updates…</span></div></div></div>
+<div id="keyTicker" role="marquee" aria-live="off">
+  <div class="kt-row kt-mod"><div class="kt-label">Modified</div><div class="kt-view"><div class="kt-track" id="ktTrackMod"><span class="kt-item">Loading…</span></div></div></div>
+  <div class="kt-row kt-ent"><div class="kt-label">Entered</div><div class="kt-view"><div class="kt-track" id="ktTrackEnt"><span class="kt-item">Loading…</span></div></div></div>
+</div>
 
 <div class="masthead">
   <div class="bubble-row">
@@ -3733,6 +3741,7 @@ async function deleteProgrammeEverywhere(testCode){
   await refreshDataProgrammePicker();
   await refreshKeyProgrammePicker();
   await refreshProgrammesTable();
+  if(typeof refreshKeyTicker === 'function') refreshKeyTicker();
   setSupabaseStatus(`Deleted "${testCode}".`, true);
   toast(`Deleted "${testCode}".`);
 }
@@ -3796,6 +3805,7 @@ async function autoDeleteExpiredKeyProgrammes(){
     refreshAllProgrammeDropdowns();
     refreshDataProgrammePicker();
     refreshKeyProgrammePicker();
+    if(typeof refreshKeyTicker === 'function') refreshKeyTicker();
   }
 }
 
@@ -6033,8 +6043,8 @@ function ktExamDate(d){
   return m ? `${m[3]}.${m[2]}.${m[1]}` : '';
 }
 function ktEsc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function ktSetItems(items){
-  const track = document.getElementById('ktTrack');
+function ktSetItems(items, trackId){
+  const track = document.getElementById(trackId);
   if(!track) return;
   const html = items.map(h=>`<span class="kt-item">${h}</span>`).join('');
   track.innerHTML = html + html; // doubled so the loop is seamless
@@ -6042,7 +6052,7 @@ function ktSetItems(items){
   track.style.animationDuration = Math.max(14, Math.round(chars * 0.085)) + 's';
 }
 async function refreshKeyTicker(){
-  if(!supabaseReady()){ ktSetItems(['Not connected to Supabase — key sheet updates unavailable.']); return; }
+  if(!supabaseReady()){ ktSetItems(['Not connected to Supabase — key sheet updates unavailable.'],'ktTrackMod'); ktSetItems(['Not connected to Supabase — key sheet updates unavailable.'],'ktTrackEnt'); return; }
   try{
     const { data, error } = await supa.from(SUPABASE_TABLE)
       .select('test_code,programme,key_data,updated_at')
@@ -6072,10 +6082,15 @@ async function refreshKeyTicker(){
         });
       }
     }catch(e){ console.warn('Key ticker: activity log unavailable', e); }
-    const items = [];
+    const modItems = [], entItems = [];
+    const cutoffMs = KEY_ENTRY_AUTO_DELETE_DAYS * 24 * 60 * 60 * 1000;
     (data || []).forEach(row=>{
       const id = programmeId(row.test_code);
       if(!id || id === 'UNSET') return;
+      // Deleted or auto-delete-expired (4+ days since last save) sheets must NOT scroll
+      if(state.deletedTestCodes && state.deletedTestCodes[id]) return;
+      const savedMs = row.updated_at ? new Date(row.updated_at).getTime() : NaN;
+      if(!isNaN(savedMs) && Date.now() - savedMs >= cutoffMs) return;
       const { key, config } = unpackKeyPayload(row.key_data, row.programme);
       if(!keyFilledCount(key)) return; // only sheets that actually have a key entered
       const programme = (config && config.programme) || row.programme || '';
@@ -6086,14 +6101,14 @@ async function refreshKeyTicker(){
       if(new Date(enteredIso) > new Date(row.updated_at)) enteredIso = row.updated_at;
       // First time = "entried at". Once changed later = "modified at" (replaces it).
       const modified = new Date(row.updated_at) - new Date(enteredIso) > 10*60*1000;
-      items.push(modified
-        ? `<b>${ktEsc(name)}</b> key is <i>modified at ${ktEsc(ktStamp(row.updated_at))}</i>`
-        : `<b>${ktEsc(name)}</b> key is entried at <em>${ktEsc(ktStamp(enteredIso))}</em>`);
+      if(modified) modItems.push(`<b>${ktEsc(name)}</b> key is <i>modified at ${ktEsc(ktStamp(row.updated_at))}</i>`);
+      else entItems.push(`<b>${ktEsc(name)}</b> key is entried at <em>${ktEsc(ktStamp(enteredIso))}</em>`);
     });
-    ktSetItems(items.length ? items : ['No key sheets entered yet.']);
+    ktSetItems(modItems.length ? modItems : ['No modified key sheets.'], 'ktTrackMod');
+    ktSetItems(entItems.length ? entItems : ['No newly entered key sheets.'], 'ktTrackEnt');
   }catch(e){
     console.warn('Key ticker could not load', e);
-    ktSetItems(['Could not load key sheet updates.']);
+    ktSetItems(['Could not load key sheet updates.'],'ktTrackMod'); ktSetItems(['Could not load key sheet updates.'],'ktTrackEnt');
   }
 }
 refreshKeyTicker();
@@ -6106,4 +6121,3 @@ setInterval(refreshKeyTicker, 60000);
 </footer>
 </body>
 </html>
-
