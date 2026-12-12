@@ -2143,56 +2143,18 @@ const DELETED_CODES_TABLE = 'deleted_test_codes';
 // state.deletedTestCodes[id] locally) so every other device learns
 // about the deletion the next time it syncs, no matter how stale its
 // own local cache is.
-async function markTestCodeDeletedRemote(testCode){
-  const id = programmeId(testCode);
-  if(!id || id === 'UNSET' || !supabaseReady()) return;
-  try{
-    const { error } = await supa.from(DELETED_CODES_TABLE)
-      .upsert({ test_code: id, deleted_at: new Date().toISOString() }, { onConflict: 'test_code' });
-    if(error) throw error;
-  }catch(e){
-    console.warn(`Could not record "${id}" in Supabase's deleted_test_codes table — other devices may still resurrect this key sheet until that table exists. See the setup comment above DELETED_CODES_TABLE.`, e);
-  }
-}
-
-// Call this whenever a previously-deleted test code should be allowed
-// to sync again (mirrors clearDeletedFlag's local-flag clearing).
-async function clearTestCodeDeletedRemote(testCode){
-  const id = programmeId(testCode);
-  if(!id || !supabaseReady()) return;
-  try{
-    const { error } = await supa.from(DELETED_CODES_TABLE).delete().eq('test_code', id);
-    if(error) throw error;
-  }catch(e){
-    console.warn(`Could not clear "${id}" from Supabase's deleted_test_codes table.`, e);
-  }
-}
-
-// Pull down every test code any device has ever deleted and merge it
-// into this device's local state.deletedTestCodes — so no matter how
-// stale this browser's own cache is, it will never push a genuinely
-// deleted key sheet back up. Call this BEFORE any adopt/push logic
-// (auto-delete sweep, "Sync all to Supabase", startup) runs.
+// Deleted test codes are NO LONGER remembered anywhere (neither in Supabase
+// nor in this file's localStorage). Deleting a key sheet just removes it.
+async function markTestCodeDeletedRemote(testCode){ /* intentionally does nothing */ }
+async function clearTestCodeDeletedRemote(testCode){ /* intentionally does nothing */ }
+// One-time housekeeping: wipe any old rows left in the deleted_test_codes
+// table and any old local flags, so past deletions stop blocking test codes.
 async function syncDeletedFlagsFromRemote(){
-  if(!supabaseReady()) return;
-  ensureProgrammesStore();
-  if(!state.deletedTestCodes || typeof state.deletedTestCodes !== 'object') state.deletedTestCodes = {};
-  try{
-    const { data, error } = await supa.from(DELETED_CODES_TABLE).select('test_code');
-    if(error) throw error;
-    let changed = false;
-    for(const row of (data || [])){
-      const id = programmeId(row.test_code);
-      if(id && !state.deletedTestCodes[id]){
-        state.deletedTestCodes[id] = true;
-        delete state.programmes[id]; // also drop any stale local copy so it can't be pushed back either
-        changed = true;
-      }
-    }
-    if(changed) saveState();
-  }catch(e){
-    console.warn('Could not read deleted_test_codes from Supabase — create that table (see setup comment above DELETED_CODES_TABLE) so deletions sync reliably across every device.', e);
-  }
+  state.deletedTestCodes = {};
+  if(!supabaseReady() || window._deletedCodesPurged) return;
+  window._deletedCodesPurged = true;
+  try{ await supa.from(DELETED_CODES_TABLE).delete().neq('test_code', ''); }
+  catch(e){ /* table may not exist - nothing to clean */ }
 }
 
 /* ==================================================================
@@ -2429,7 +2391,7 @@ async function saveKeyToSupabase(){
   // subject/question layout, not just the raw answer letters.
   try{
     const chk = await supa.from(SUPABASE_TABLE).select('test_code,programme,key_data').eq('test_code', testCode).maybeSingle();
-    const clash = chk && !chk.error ? programmeClash(chk.data, state.config.programme) : null;
+    const clash = chk && !chk.error ? programmeClash(chk.data, state.config.programme, state.config.date) : null;
     if(clash){
       const msg = `Test code "${testCode}" is already used by "${clash}". Saving it for "${state.config.programme}" would overwrite that key. Please give this exam a different test code (e.g. "${testCode} SR") and save again.`;
       setSupabaseStatus(msg, false); toast(msg); alert(msg);
@@ -2681,7 +2643,6 @@ async function doDeleteSavedKey(){
     if(!confirm(`"${current}" hasn't actually been saved anywhere yet — clear it (and its exam date) out of Exam Setup?`)) return;
     ensureProgrammesStore();
     delete state.programmes[programmeId(current)];
-    state.deletedTestCodes[programmeId(current)] = true;
     await markTestCodeDeletedRemote(current);
     state.config.programme = '';
     state.config.test = '';
@@ -2718,7 +2679,6 @@ async function doDeleteSavedKey(){
   // Remember this was a deliberate delete, so Exam Setup auto-sync won't
   // quietly recreate a blank row for it next time this test code is
   // touched — only an explicit key save/sync brings it back.
-  state.deletedTestCodes[programmeId(testCode)] = true;
   await markTestCodeDeletedRemote(testCode);
   // If the test code you just deleted is the one currently active on screen,
   // clear the boxes too so a deleted key doesn't keep showing on screen.
@@ -2865,14 +2825,22 @@ function programmeId(test){
 // (e.g. JR BPC STAR SUPER CHAINA and SR BPC STAR SUPER CHAINA) cannot share it:
 // the second would silently overwrite the first one's key. Detect that clash.
 function normProgName(p){ return String(p || '').replace(/\s+/g,' ').trim().toUpperCase(); }
-function programmeClash(existingRow, newProgramme){
+function programmeClash(existingRow, newProgramme, newDate){
+  // A row already sitting in Supabase under this test code belongs to a
+  // DIFFERENT exam if its programme name differs OR its exam date differs
+  // (e.g. last week's NMT-14 vs today's NMT-14). This applies even when the
+  // existing row has no key entered yet - a blank row must not be silently
+  // overwritten by an older programme either.
   if(!existingRow) return null;
   const old = normProgName(existingRow.programme);
   const now = normProgName(newProgramme);
-  if(!old || !now || old === now) return null;
-  const { key } = unpackKeyPayload(existingRow.key_data, existingRow.programme);
-  if(!keyFilledCount(key)) return null; // nothing to overwrite yet
-  return existingRow.programme;
+  const { config } = unpackKeyPayload(existingRow.key_data, existingRow.programme);
+  const oldDate = String((config && config.date) || '').trim();
+  const nowDate = String(newDate || '').trim();
+  const nameDiffers = !!old && !!now && old !== now;
+  const dateDiffers = !!oldDate && !!nowDate && oldDate !== nowDate;
+  if(!nameDiffers && !dateDiffers) return null;
+  return (existingRow.programme || old) + (oldDate ? ' (' + oldDate + ')' : '');
 }
 function ensureProgrammesStore(){
   if(!state.programmes || typeof state.programmes !== 'object') state.programmes = {};
@@ -2913,7 +2881,9 @@ function saveActiveProgrammeSnapshot(autoSync){
   ensureProgrammesStore();
   const id = programmeId(state.config.test);
   if(!id) return;
+  const _prevRec = state.programmes[id];
   state.programmes[id] = currentSnapshot();
+  if(_prevRec && _prevRec.syncedOnce) state.programmes[id].syncedOnce = true;
   saveState();
   refreshAllProgrammeDropdowns();
   if(autoSync && id !== 'UNSET' && !state.deletedTestCodes[id]) saveKeyToSupabase();
@@ -3293,11 +3263,21 @@ async function runSyncAllToSupabase(){
           // starts with none here until this device uploads its own.
           roster: [],
           omr: [],
-          updatedAt: row.updated_at || new Date().toISOString()
+          updatedAt: row.updated_at || new Date().toISOString(),
+          syncedOnce: true
         };
         adopted++;
       }
-      if(adopted) saveState();
+      // A programme this browser already synced once but that is no longer in
+      // Supabase was deleted (here or on another device) - drop the stale
+      // local copy instead of pushing it back up.
+      const remoteIds = new Set((remoteRows || []).map(r => programmeId(r.test_code)));
+      for(const id of Object.keys(state.programmes)){
+        if(state.programmes[id] && state.programmes[id].syncedOnce && !remoteIds.has(id)){
+          delete state.programmes[id]; adopted += 0; window._prunedLocal = true;
+        }
+      }
+      if(adopted || window._prunedLocal){ saveState(); window._prunedLocal = false; }
     }
   }catch(e){
     console.warn('Could not list Supabase programmes for sync-all', e);
@@ -3342,7 +3322,7 @@ async function runSyncAllToSupabase(){
     // The label says "Key last saved", so only the key itself should be
     // able to move that timestamp.
     const existingRow = remoteByTest.get(rec.test);
-    const clashWith = programmeClash(existingRow, rec.programme);
+    const clashWith = programmeClash(existingRow, rec.programme, rec.date);
     if(clashWith){
       console.warn(`Test code "${rec.test}" already belongs to "${clashWith}" — skipped "${rec.programme}"`);
       toast(`Test code "${rec.test}" is already used by "${clashWith}". Change the test code for "${rec.programme}" (e.g. "${rec.test} SR") so it doesn't overwrite.`);
@@ -3363,7 +3343,7 @@ async function runSyncAllToSupabase(){
     try{
       const { error } = await supa.from(SUPABASE_TABLE).upsert(upsertRow, { onConflict: 'test_code' });
       if(error){ console.warn('Sync failed for', rec.test, error); failed++; }
-      else{ ok++; clearDeletedFlag(rec.test); if(!dataChanged) unchanged++; }
+      else{ ok++; clearDeletedFlag(rec.test); if(state.programmes[programmeId(rec.test)]) state.programmes[programmeId(rec.test)].syncedOnce = true; if(!dataChanged) unchanged++; }
     }catch(e){ console.warn('Sync failed for', rec.test, e); failed++; }
   }
   const adoptedNote = adopted ? ` (${adopted} pulled in from other devices/browsers first)` : '';
@@ -3754,7 +3734,6 @@ async function deleteProgrammeEverywhere(testCode){
   delete state.programmes[programmeId(testCode)];
   // Remember this was a deliberate delete, so Exam Setup auto-sync won't
   // quietly recreate a blank row for it next time this test code is touched.
-  state.deletedTestCodes[programmeId(testCode)] = true;
   await markTestCodeDeletedRemote(testCode);
   if(programmeId(state.config.test) === programmeId(testCode)){
     state.key = {};
@@ -3816,7 +3795,6 @@ async function autoDeleteExpiredKeyProgrammes(){
     logActivity('delete', `Auto-deleted expired key sheet "${testCode}" (${KEY_ENTRY_AUTO_DELETE_DAYS}+ days old)`);
     const id = programmeId(testCode);
     delete state.programmes[id];
-    state.deletedTestCodes[id] = true; // so nothing silently resurrects it via auto-sync later
     await markTestCodeDeletedRemote(testCode);
     if(programmeId(state.config.test) === id){
       state.key = {};
@@ -3837,7 +3815,7 @@ async function autoDeleteExpiredKeyProgrammes(){
 }
 
 function saveState(){
-  try{ localStorage.setItem(LS_KEY, JSON.stringify(state)); }
+  try{ localStorage.setItem(LS_KEY, JSON.stringify(state, (k,v)=> k==='deletedTestCodes' ? undefined : v)); }
   catch(e){ console.warn('save failed', e); }
 }
 function loadState(){
@@ -6146,4 +6124,3 @@ setInterval(refreshKeyTicker, 60000);
 </footer>
 </body>
 </html>
-
