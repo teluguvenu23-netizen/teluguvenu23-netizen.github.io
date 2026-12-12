@@ -2405,6 +2405,7 @@ async function saveKeyToSupabase(){
     else{
       const dateNote = state.config.date ? '' : ' — note: no exam date is set in Exam Setup, so none was saved with this key.';
       setSupabaseStatus(`Key sheet for "${testCode}" saved to Supabase.${dateNote}`, !dateNote);
+      { const _p = state.programmes[programmeId(testCode)]; if(_p){ _p.syncedOnce = true; delete _p.pendingPush; saveState(); } }
       refreshSavedKeyPicker(); refreshDataProgrammePicker(); refreshKeyProgrammePicker();
       if(typeof refreshKeyTicker === 'function') refreshKeyTicker();
     }
@@ -2851,6 +2852,7 @@ function saveActiveProgrammeSnapshot(autoSync){
   const _prevRec = state.programmes[id];
   state.programmes[id] = currentSnapshot();
   if(_prevRec && _prevRec.syncedOnce) state.programmes[id].syncedOnce = true;
+  state.programmes[id].pendingPush = true; // created/edited in THIS version on this browser - allowed to be pushed up
   saveState();
   refreshAllProgrammeDropdowns();
   if(autoSync && id !== 'UNSET') saveKeyToSupabase();
@@ -3232,10 +3234,16 @@ async function runSyncAllToSupabase(){
       // Supabase was deleted (here or on another device) - drop the stale
       // local copy instead of pushing it back up.
       const remoteIds = new Set((remoteRows || []).map(r => programmeId(r.test_code)));
+      // Only programmes that (a) already exist in Supabase, or (b) were created /
+      // edited in this version on this browser (pendingPush) may be pushed.
+      // Anything else is an old leftover copy in this browser's storage - or
+      // something deleted / auto-deleted elsewhere - so it is dropped here and
+      // never pushed back up (this is what stopped old key sheets reappearing).
       for(const id of Object.keys(state.programmes)){
-        if(state.programmes[id] && state.programmes[id].syncedOnce && !remoteIds.has(id)){
-          delete state.programmes[id]; adopted += 0; window._prunedLocal = true;
-        }
+        const r = state.programmes[id];
+        if(!r) continue;
+        if(remoteIds.has(id)){ r.syncedOnce = true; continue; }
+        if(r.syncedOnce || !r.pendingPush){ delete state.programmes[id]; window._prunedLocal = true; }
       }
       if(adopted || window._prunedLocal){ saveState(); window._prunedLocal = false; }
     }
@@ -3304,7 +3312,7 @@ async function runSyncAllToSupabase(){
     try{
       const { error } = await supa.from(SUPABASE_TABLE).upsert(upsertRow, { onConflict: 'test_code' });
       if(error){ console.warn('Sync failed for', rec.test, error); failNotes.push(`${rec.test}: ${error.message}`); failed++; }
-      else{ ok++; if(state.programmes[programmeId(rec.test)]) state.programmes[programmeId(rec.test)].syncedOnce = true; if(!dataChanged) unchanged++; }
+      else{ ok++; if(state.programmes[programmeId(rec.test)]){ state.programmes[programmeId(rec.test)].syncedOnce = true; delete state.programmes[programmeId(rec.test)].pendingPush; } if(!dataChanged) unchanged++; }
     }catch(e){ console.warn('Sync failed for', rec.test, e); failNotes.push(`${rec.test}: ${e && e.message ? e.message : 'network error'}`); failed++; }
   }
   const adoptedNote = adopted ? ` (${adopted} pulled in from other devices/browsers first)` : '';
