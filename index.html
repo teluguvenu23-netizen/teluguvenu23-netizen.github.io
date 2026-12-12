@@ -808,7 +808,7 @@ tr:hover td{background:#faf8f1;}
 }
 
 /* ---- Top scrolling ticker: one message per entered key sheet ---- */
-:root{ --ticker-h:68px; --ticker-row:34px; }
+:root{ --ticker-h:36px; --ticker-row:34px; }
 body{ padding-top:var(--ticker-h); }
 #keyTicker{
   position:fixed; top:0; left:0; right:0; height:var(--ticker-h); z-index:9000;
@@ -912,7 +912,6 @@ body{ padding-top:var(--ticker-h); }
 </script>
 
 <div id="keyTicker" role="marquee" aria-live="off">
-  <div class="kt-row kt-mod"><div class="kt-label">Modified</div><div class="kt-view"><div class="kt-track" id="ktTrackMod"><span class="kt-item">Loading…</span></div></div></div>
   <div class="kt-row kt-ent"><div class="kt-label">Entered</div><div class="kt-view"><div class="kt-track" id="ktTrackEnt"><span class="kt-item">Loading…</span></div></div></div>
 </div>
 
@@ -2428,6 +2427,15 @@ async function saveKeyToSupabase(){
   // scheme, programme/date) so that anyone loading this test code — even on
   // a browser that has never had Exam Setup filled in — gets a matching
   // subject/question layout, not just the raw answer letters.
+  try{
+    const chk = await supa.from(SUPABASE_TABLE).select('test_code,programme,key_data').eq('test_code', testCode).maybeSingle();
+    const clash = chk && !chk.error ? programmeClash(chk.data, state.config.programme) : null;
+    if(clash){
+      const msg = `Test code "${testCode}" is already used by "${clash}". Saving it for "${state.config.programme}" would overwrite that key. Please give this exam a different test code (e.g. "${testCode} SR") and save again.`;
+      setSupabaseStatus(msg, false); toast(msg); alert(msg);
+      return;
+    }
+  }catch(e){ console.warn('Test code check skipped', e); }
   window._ktEnteredAt = window._ktEnteredAt || {};
   const ktId = programmeId(testCode);
   if(!window._ktEnteredAt[ktId]){
@@ -2852,6 +2860,19 @@ let computed = null; // { students: [...], byAdm: Map, questionStats: [...] }
    ================================================================== */
 function programmeId(test){
   return (test || '').trim().toUpperCase();
+}
+// A test code (e.g. NMT-14) is the database key, so two different programmes
+// (e.g. JR BPC STAR SUPER CHAINA and SR BPC STAR SUPER CHAINA) cannot share it:
+// the second would silently overwrite the first one's key. Detect that clash.
+function normProgName(p){ return String(p || '').replace(/\s+/g,' ').trim().toUpperCase(); }
+function programmeClash(existingRow, newProgramme){
+  if(!existingRow) return null;
+  const old = normProgName(existingRow.programme);
+  const now = normProgName(newProgramme);
+  if(!old || !now || old === now) return null;
+  const { key } = unpackKeyPayload(existingRow.key_data, existingRow.programme);
+  if(!keyFilledCount(key)) return null; // nothing to overwrite yet
+  return existingRow.programme;
 }
 function ensureProgrammesStore(){
   if(!state.programmes || typeof state.programmes !== 'object') state.programmes = {};
@@ -3321,6 +3342,12 @@ async function runSyncAllToSupabase(){
     // The label says "Key last saved", so only the key itself should be
     // able to move that timestamp.
     const existingRow = remoteByTest.get(rec.test);
+    const clashWith = programmeClash(existingRow, rec.programme);
+    if(clashWith){
+      console.warn(`Test code "${rec.test}" already belongs to "${clashWith}" — skipped "${rec.programme}"`);
+      toast(`Test code "${rec.test}" is already used by "${clashWith}". Change the test code for "${rec.programme}" (e.g. "${rec.test} SR") so it doesn't overwrite.`);
+      failed++; continue;
+    }
     const existingKeyStable = existingRow ? stableStringify((existingRow.key_data && existingRow.key_data.key) || {}) : null;
     const payloadKeyStable = stableStringify(payload.key || {});
     const dataChanged = !existingRow || existingKeyStable !== payloadKeyStable;
@@ -6052,7 +6079,7 @@ function ktSetItems(items, trackId){
   track.style.animationDuration = Math.max(14, Math.round(chars * 0.085)) + 's';
 }
 async function refreshKeyTicker(){
-  if(!supabaseReady()){ ktSetItems(['Not connected to Supabase — key sheet updates unavailable.'],'ktTrackMod'); ktSetItems(['Not connected to Supabase — key sheet updates unavailable.'],'ktTrackEnt'); return; }
+  if(!supabaseReady()){ ktSetItems(['Not connected to Supabase — key sheet updates unavailable.'],'ktTrackEnt'); return; }
   try{
     const { data, error } = await supa.from(SUPABASE_TABLE)
       .select('test_code,programme,key_data,updated_at')
@@ -6082,7 +6109,7 @@ async function refreshKeyTicker(){
         });
       }
     }catch(e){ console.warn('Key ticker: activity log unavailable', e); }
-    const modItems = [], entItems = [];
+    const entItems = [];
     const cutoffMs = KEY_ENTRY_AUTO_DELETE_DAYS * 24 * 60 * 60 * 1000;
     (data || []).forEach(row=>{
       const id = programmeId(row.test_code);
@@ -6101,14 +6128,12 @@ async function refreshKeyTicker(){
       if(new Date(enteredIso) > new Date(row.updated_at)) enteredIso = row.updated_at;
       // First time = "entried at". Once changed later = "modified at" (replaces it).
       const modified = new Date(row.updated_at) - new Date(enteredIso) > 10*60*1000;
-      if(modified) modItems.push(`<b>${ktEsc(name)}</b> key is <i>modified at ${ktEsc(ktStamp(row.updated_at))}</i>`);
-      else entItems.push(`<b>${ktEsc(name)}</b> key is entried at <em>${ktEsc(ktStamp(enteredIso))}</em>`);
+      entItems.push(`<b>${ktEsc(name)}</b> key is entried at <em>${ktEsc(ktStamp(enteredIso))}</em>`);
     });
-    ktSetItems(modItems.length ? modItems : ['No modified key sheets.'], 'ktTrackMod');
-    ktSetItems(entItems.length ? entItems : ['No newly entered key sheets.'], 'ktTrackEnt');
+    ktSetItems(entItems.length ? entItems : ['No key sheets entered yet.'], 'ktTrackEnt');
   }catch(e){
     console.warn('Key ticker could not load', e);
-    ktSetItems(['Could not load key sheet updates.'],'ktTrackMod'); ktSetItems(['Could not load key sheet updates.'],'ktTrackEnt');
+    ktSetItems(['Could not load key sheet updates.'],'ktTrackEnt');
   }
 }
 refreshKeyTicker();
@@ -6121,3 +6146,4 @@ setInterval(refreshKeyTicker, 60000);
 </footer>
 </body>
 </html>
+
