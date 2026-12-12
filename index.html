@@ -2810,7 +2810,7 @@ function programmeClash(existingRow, newProgramme, newDate){
   const nameDiffers = !!old && !!now && old !== now;
   const dateDiffers = !!oldDate && !!nowDate && oldDate !== nowDate;
   if(!nameDiffers && !dateDiffers) return null;
-  return (existingRow.programme || old) + (oldDate ? ' (' + oldDate + ')' : '');
+  return (existingRow.programme || old) + (oldDate ? ' (exam date ' + formatExamDateDMY(oldDate) + ')' : '');
 }
 function ensureProgrammesStore(){
   if(!state.programmes || typeof state.programmes !== 'object') state.programmes = {};
@@ -3286,7 +3286,7 @@ async function runSyncAllToSupabase(){
     if(clashWith){
       console.warn(`Test code "${rec.test}" already belongs to "${clashWith}" — skipped "${rec.programme}"`);
       toast(`Test code "${rec.test}" is already used by "${clashWith}". Change the test code for "${rec.programme}" (e.g. "${rec.test} SR") so it doesn't overwrite.`);
-      failNotes.push(`"${rec.programme}" (${rec.test}): test code ${rec.test} in Supabase already belongs to "${clashWith}" - use Edit to change one of the test codes, or Delete the wrong one, then Sync all again.`);
+      failNotes.push(`This browser has "${rec.programme}" (${rec.test}, exam date ${rec.date ? formatExamDateDMY(rec.date) : 'not set'}), but test code ${rec.test} in Supabase already belongs to "${clashWith}". These are two different exams sharing one test code - use Edit to give one a new test code, or Delete the old one, then Sync all again.`);
       failed++; continue;
     }
     const existingKeyStable = existingRow ? stableStringify((existingRow.key_data && existingRow.key_data.key) || {}) : null;
