@@ -2358,15 +2358,40 @@ async function saveKeyToSupabase(){
     setSupabaseStatus('No test code set on Exam Setup yet — set a test code before saving the key, otherwise it can\'t be matched to an exam later.', false);
     return;
   }
+  // FIX: take a snapshot of the exam config + key RIGHT NOW, before any await.
+  // Callers (e.g. "Save subject ranges") blank state.config.programme/date and
+  // state.key immediately after calling this, so reading state.* after the
+  // awaits below used to save an EMPTY programme name, date and key.
+  const _snapRec = state.programmes && state.programmes[programmeId(testCode)];
+  const snap = {
+    programme: state.config.programme || (_snapRec && _snapRec.programme) || '',
+    test: testCode,
+    date: state.config.date || (_snapRec && _snapRec.date) || '',
+    subjects: JSON.parse(JSON.stringify(state.config.subjects || [])),
+    correct: state.config.correct,
+    wrong: state.config.wrong,
+    unanswered: state.config.unanswered,
+    topN: state.config.topN
+  };
+  const snapKey = JSON.parse(JSON.stringify((_snapRec && state.keyForTest !== testCode && _snapRec.key) ? _snapRec.key : (state.key || {})));
+  if(!snap.programme){
+    setSupabaseStatus('Programme name is empty - not saved to Supabase (it would have been stored without a name).', false);
+    return;
+  }
   // key_data carries both the answers AND the exam config (subjects, marking
   // scheme, programme/date) so that anyone loading this test code — even on
   // a browser that has never had Exam Setup filled in — gets a matching
   // subject/question layout, not just the raw answer letters.
   try{
     const chk = await supa.from(SUPABASE_TABLE).select('test_code,programme,key_data').eq('test_code', testCode).maybeSingle();
-    const clash = chk && !chk.error ? programmeClash(chk.data, state.config.programme, state.config.date) : null;
+    if(chk && !chk.error && chk.data && !snap.date){
+      // never wipe a date that is already stored remotely
+      const { config: _rc } = unpackKeyPayload(chk.data.key_data, chk.data.programme);
+      if(_rc && _rc.date) snap.date = _rc.date;
+    }
+    const clash = chk && !chk.error ? programmeClash(chk.data, snap.programme, snap.date) : null;
     if(clash){
-      const msg = `Test code "${testCode}" is already used by "${clash}". Saving it for "${state.config.programme}" would overwrite that key. Please give this exam a different test code (e.g. "${testCode} SR") and save again.`;
+      const msg = `Test code "${testCode}" is already used by "${clash}". Saving it for "${snap.programme}" would overwrite that key. Please give this exam a different test code (e.g. "${testCode} SR") and save again.`;
       setSupabaseStatus(msg, false); toast(msg); alert(msg);
       return;
     }
@@ -2382,28 +2407,19 @@ async function saveKeyToSupabase(){
   }
   const payload = {
     enteredAt: window._ktEnteredAt[ktId],
-    key: state.key,
-    config: {
-      programme: state.config.programme,
-      test: state.config.test,
-      date: state.config.date,
-      subjects: state.config.subjects,
-      correct: state.config.correct,
-      wrong: state.config.wrong,
-      unanswered: state.config.unanswered,
-      topN: state.config.topN
-    }
+    key: snapKey,
+    config: snap
   };
   try{
     const { error } = await supa.from(SUPABASE_TABLE).upsert({
       test_code: testCode,
-      programme: state.config.programme,
+      programme: snap.programme,
       key_data: payload,
       updated_at: new Date().toISOString()
     }, { onConflict: 'test_code' });
     if(error){ console.warn('Supabase save failed', error); setSupabaseStatus('Key saved locally — Supabase sync failed: ' + error.message, false); }
     else{
-      const dateNote = state.config.date ? '' : ' — note: no exam date is set in Exam Setup, so none was saved with this key.';
+      const dateNote = snap.date ? '' : ' — note: no exam date is set in Exam Setup, so none was saved with this key.';
       setSupabaseStatus(`Key sheet for "${testCode}" saved to Supabase.${dateNote}`, !dateNote);
       { const _p = state.programmes[programmeId(testCode)]; if(_p){ _p.syncedOnce = true; delete _p.pendingPush; saveState(); } }
       refreshSavedKeyPicker(); refreshDataProgrammePicker(); refreshKeyProgrammePicker();
@@ -2444,6 +2460,8 @@ async function loadKeyForCurrentTest(){
       // scheme) — keep this device's existing values for anything missing
       // rather than blanking them out.
       state.config.programme = remoteConfig.programme || state.config.programme;
+      { const _lr = state.programmes && state.programmes[programmeId(testCode)];
+        state.config.date = remoteConfig.date || (_lr && _lr.date) || state.config.date; }
       state.config.subjects = remoteConfig.subjects ? JSON.parse(JSON.stringify(remoteConfig.subjects)) : state.config.subjects;
       state.config.correct = remoteConfig.correct ?? state.config.correct;
       state.config.wrong = remoteConfig.wrong ?? state.config.wrong;
@@ -2855,7 +2873,7 @@ function saveActiveProgrammeSnapshot(autoSync){
   state.programmes[id].pendingPush = true; // created/edited in THIS version on this browser - allowed to be pushed up
   saveState();
   refreshAllProgrammeDropdowns();
-  if(autoSync && id !== 'UNSET') saveKeyToSupabase();
+  if(autoSync && id !== 'UNSET') return saveKeyToSupabase();
 }
 // Call whenever the user takes an action that should count as "I want this
 // test code's key synced to Supabase again" — clears the deleted-flag set
@@ -3382,10 +3400,11 @@ async function getProgrammesRows(){
         .filter(r => r.test_code && r.test_code.trim().toUpperCase() !== 'UNSET')
         .map(r=>{
           const { key, config } = unpackKeyPayload(r.key_data, r.programme);
+          const _loc = state.programmes && state.programmes[programmeId(r.test_code)];
           return {
             test: r.test_code,
-            programme: (config && config.programme) || r.programme || '',
-            date: (config && config.date) || '',
+            programme: (config && config.programme) || r.programme || (_loc && _loc.programme) || '',
+            date: (config && config.date) || (_loc && _loc.date) || '',
             subjects: (config && config.subjects) || [],
             key: key || {},
             updatedAt: r.updated_at || ''
@@ -3649,19 +3668,22 @@ async function doRowEdit(testCode){
   }
   const rec = state.programmes[oldId] || null;
   if(!remoteRow && !rec){ toast(`"${testCode}" was not found in Supabase or on this browser.`); return; }
-  let curName = '';
-  if(remoteRow){ const { config } = unpackKeyPayload(remoteRow.key_data, remoteRow.programme); curName = (config && config.programme) || remoteRow.programme || ''; }
+  let curName = '', curDate = '';
+  if(remoteRow){ const { config } = unpackKeyPayload(remoteRow.key_data, remoteRow.programme); curName = (config && config.programme) || remoteRow.programme || ''; curDate = (config && config.date) || ''; }
   else curName = rec.programme || '';
+  if(!curDate && rec && rec.date) curDate = rec.date;
 
   const ov = document.createElement('div');
   ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px';
   ov.innerHTML = `<div style="background:#fff;color:#222;border-radius:12px;padding:20px;max-width:460px;width:100%;box-shadow:0 10px 40px rgba(0,0,0,.3)">
     <h3 style="margin:0 0 6px">Edit programme</h3>
-    <p style="margin:0 0 12px;font-size:12px;color:#666">Only the programme name and test code can be changed here. The key, exam date and key-saved time stay exactly as they are.</p>
+    <p style="margin:0 0 12px;font-size:12px;color:#666">Programme name, test code and exam date can be changed here. The key and key-saved time stay exactly as they are.</p>
     <label style="font-size:12px;font-weight:700">Programme name</label>
     <input id="_edName" type="text" style="width:100%;box-sizing:border-box;padding:8px;margin:4px 0 10px;border:1px solid #bbb;border-radius:8px">
     <label style="font-size:12px;font-weight:700">Test code</label>
     <input id="_edCode" type="text" style="width:100%;box-sizing:border-box;padding:8px;margin:4px 0 10px;border:1px solid #bbb;border-radius:8px">
+    <label style="font-size:12px;font-weight:700">Exam date</label>
+    <input id="_edDate" type="date" style="width:100%;box-sizing:border-box;padding:8px;margin:4px 0 10px;border:1px solid #bbb;border-radius:8px">
     <p id="_edErr" style="color:#b3261e;font-size:12px;font-weight:700;min-height:1em;margin:0 0 10px"></p>
     <div style="display:flex;gap:8px;justify-content:flex-end">
       <button id="_edCancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
@@ -3670,12 +3692,14 @@ async function doRowEdit(testCode){
   document.body.appendChild(ov);
   const nameEl = ov.querySelector('#_edName'), codeEl = ov.querySelector('#_edCode'), errEl = ov.querySelector('#_edErr');
   nameEl.value = curName; codeEl.value = testCode;
+  const dateEl = ov.querySelector('#_edDate'); dateEl.value = curDate;
   ov.querySelector('#_edCancel').onclick = ()=> ov.remove();
   ov.querySelector('#_edSave').onclick = async ()=>{
     const newName = nameEl.value.replace(/\s+/g,' ').trim();
     const newCode = codeEl.value.trim();
     if(!newName || !newCode){ errEl.textContent = 'Programme name and test code cannot be empty.'; return; }
-    if(newName === curName && newCode === testCode){ ov.remove(); return; }
+    const newDate = dateEl.value || '';
+    if(newName === curName && newCode === testCode && newDate === curDate){ ov.remove(); return; }
     const codeChanged = newCode !== testCode;
     const newId = programmeId(newCode);
     if(codeChanged){
@@ -3691,7 +3715,7 @@ async function doRowEdit(testCode){
     if(remoteRow && supabaseReady()){
       const { key, config } = unpackKeyPayload(remoteRow.key_data, remoteRow.programme);
       const kd = remoteRow.key_data && remoteRow.key_data.key ? { ...remoteRow.key_data } : { key };
-      kd.config = { ...(config || {}), programme: newName, test: newCode };
+      kd.config = { ...(config || {}), programme: newName, test: newCode, date: newDate };
       try{
         let error;
         if(codeChanged){
@@ -3705,13 +3729,14 @@ async function doRowEdit(testCode){
       }catch(e){ errEl.textContent = 'Could not reach Supabase - nothing was changed.'; return; }
     }
     if(rec){
-      const moved = { ...rec, programme: newName, test: newCode };
+      const moved = { ...rec, programme: newName, test: newCode, date: newDate };
       if(newId !== oldId) delete state.programmes[oldId];
       state.programmes[newId] = moved;
     }
     if(programmeId(state.config.test) === oldId){
       state.config.programme = newName;
       state.config.test = newCode;
+      state.config.date = newDate;
       state.keyForTest = newCode;
     }
     saveState();
@@ -4254,7 +4279,7 @@ document.getElementById('btnResetAll').addEventListener('click', ()=>{
   refreshAllProgrammeDropdowns();
   toast('All saved data cleared — start fresh from Exam Setup.');
 });
-function doApplySubjects(){
+async function doApplySubjects(){
   const rows = document.querySelectorAll('#subjectRows > div');
   const subs = [];
   rows.forEach((row)=>{
@@ -4270,13 +4295,15 @@ function doApplySubjects(){
   saveState();
   renderSubjectRows();
   renderKeyBlocks();
-  saveActiveProgrammeSnapshot(true);
+  const _savedLabel = `${state.config.programme} · ${state.config.test}`;
+  // FIX: wait for the Supabase save to finish BEFORE the exam fields are blanked below.
+  try{ await saveActiveProgrammeSnapshot(true); }catch(e){ console.warn('Programme save failed', e); }
   // Re-parse the currently staged .dat file (if any) so already-loaded
   // responses immediately reflect the updated block sizes too.
   if(pendingDatFile){
     stageDatFile(pendingDatFile);
   }
-  alert(`Subject ranges saved — "${state.config.programme} · ${state.config.test}" saved as a programme.`);
+  alert(`Subject ranges saved — "${_savedLabel}" saved as a programme.`);
   state.config.programme = '';
   state.config.test = '';
   state.config.date = '';
