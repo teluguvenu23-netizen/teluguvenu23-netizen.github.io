@@ -963,7 +963,8 @@ body{ padding-top:var(--ticker-h); }
       <div class="row">
         <div>
           <label>Test code</label>
-          <input type="text" id="cfgTest" value="" placeholder="e.g. CNT-01">
+          <input type="text" id="cfgTest" value="" placeholder="e.g. CNT-01" list="testSuggest" autocomplete="off">
+          <datalist id="testSuggest"></datalist>
         </div>
         <div>
           <label>Exam date</label>
@@ -995,7 +996,7 @@ body{ padding-top:var(--ticker-h); }
          status, a Key Entry shortcut and a Delete button that removes it
          everywhere (this browser and Supabase). -->
     <p class="subsection-title">Programmes</p>
-    <p class="section-note" style="margin-top:0">Every programme you've saved above is listed here. "Key last saved" and "Auto-delete" show, for any programme with a key entered, when that key was last saved and the exact date/time it's due to be auto-removed 4 days after that (checked whenever this list loads or "Refresh list" is clicked). Click "Edit" to load a row's details back into the Exam details/Subjects card above for changes; click "Key Entry" on a row to jump straight to that programme's answer key below; click "Delete" to permanently remove it — including its key, roster and uploaded responses — from this browser and from Supabase.</p>
+    <p class="section-note" style="margin-top:0">Every programme you've saved above is listed here. "Key last saved" and "Auto-delete" show, for any programme with a key entered, when that key was last saved and the exact date/time it's due to be auto-removed 3 days after that (checked whenever this list loads or "Refresh list" is clicked). Click "Edit" to load a row's details back into the Exam details/Subjects card above for changes; click "Key Entry" on a row to jump straight to that programme's answer key below; click "Delete" to permanently remove it — including its key, roster and uploaded responses — from this browser and from Supabase.</p>
     <div class="card" style="margin-bottom:14px">
       <div class="btn-row" style="margin-bottom:10px">
         <button class="btn btn-ghost btn-sm" id="btnRefreshProgrammesTable" type="button">Refresh list</button>
@@ -3218,7 +3219,7 @@ async function runSyncAllToSupabase(){
       for(const row of (remoteRows || [])){
         const id = programmeId(row.test_code);
         if(!id || id === 'UNSET') continue;
-        // Never re-adopt a programme the user (or the 4-day auto-cleanup)
+        // Never re-adopt a programme the user (or the 3-day auto-cleanup)
         // has explicitly deleted on this browser — otherwise a row that's
         // slow to actually disappear from Supabase (or one still sitting
         // there from a race with autoDeleteExpiredKeyProgrammes()) gets
@@ -3263,6 +3264,16 @@ async function runSyncAllToSupabase(){
         if(remoteIds.has(id)){ r.syncedOnce = true; continue; }
         if(r.syncedOnce || !r.pendingPush){ delete state.programmes[id]; window._prunedLocal = true; }
       }
+      // The exam still on screen may be one that was deleted elsewhere. Clear it,
+      // or the next DAT / student list upload would save it and push it back.
+      const activeId = programmeId(state.config.test);
+      if(activeId && !remoteIds.has(activeId) && !state.programmes[activeId]){
+        state.config.programme = state.config.test = state.config.date = '';
+        state.key = {};
+        state.keyForTest = '';
+        saveState();
+        renderSetupForm(); renderKeyBlocks(); renderStatusStrip(); renderActiveExamBanners();
+      }
       if(adopted || window._prunedLocal){ saveState(); window._prunedLocal = false; }
     }
   }catch(e){
@@ -3304,7 +3315,7 @@ async function runSyncAllToSupabase(){
     // row for reasons that have nothing to do with an actual edit — which
     // made this fire as "changed" on ordinary page loads and silently
     // re-stamp updated_at to "now", resetting "Key last saved" (and the
-    // 4-day auto-delete countdown) even though nobody touched the key.
+    // 3-day auto-delete countdown) even though nobody touched the key.
     // The label says "Key last saved", so only the key itself should be
     // able to move that timestamp.
     const existingRow = remoteByTest.get(rec.test);
@@ -3814,7 +3825,7 @@ async function deleteProgrammeEverywhere(testCode){
    button is clicked — never on a timer, and never silently retried,
    so it can't run more than the user's own opens/refreshes trigger.
    ================================================================== */
-const KEY_ENTRY_AUTO_DELETE_DAYS = 4;
+const KEY_ENTRY_AUTO_DELETE_DAYS = 3;
 async function autoDeleteExpiredKeyProgrammes(){
   if(!supabaseReady()) return; // no shared clock/source of truth to judge the auto-delete window against while offline
   ensureProgrammesStore();
@@ -6164,5 +6175,67 @@ setInterval(refreshKeyTicker, 60000);
   <strong>Narayana Medical Academy - OMR Evaluation Result</strong><br>
   OMR result and error list tool by Narayana Medical Academy: convert OASES .dat response files, generate student results, section-wise and campus-wise error lists, and internal summary with subject-wise mark ranges.
 </footer>
+<script>
+/* Test code suggestions: next number after the codes already used for the chosen programme. */
+(function(){
+  const box = document.getElementById('cfgTest'), prog = document.getElementById('cfgProgramme');
+  async function suggest(){
+    let rows = Object.values((state && state.programmes) || {}).map(r=>({p:r.programme, t:r.test}));
+    if(supabaseReady()){
+      try{
+        const { data } = await supa.from(SUPABASE_TABLE).select('test_code,programme');
+        if(data) rows = data.map(r=>({p:r.programme, t:r.test_code}));
+      }catch(e){}
+    }
+    const used = new Set(rows.map(r=>programmeId(r.t)));
+    const next = new Map();
+    rows.filter(r=>!prog.value || r.p === prog.value).forEach(r=>{
+      const m = String(r.t || '').trim().match(/^(.*?)(\d+)$/);
+      if(!m) return;
+      const k = m[1].toUpperCase(), n = Number(m[2]);
+      if(!next.has(k) || n > next.get(k).n) next.set(k, {n, pre:m[1], w:m[2].length});
+    });
+    document.getElementById('testSuggest').replaceChildren(...[...next.values()].map(v=>{
+      let n = v.n, code;
+      do{ code = v.pre + String(++n).padStart(v.w,'0'); }while(used.has(programmeId(code)));
+      return new Option(code, code);
+    }));
+  }
+  box.addEventListener('focus', suggest);
+  prog.addEventListener('change', suggest);
+})();
+</script>
+<script>
+/* Refuse a test code that another saved exam already uses (WNT-6, wnt-06 and WNT-06 count as the same).
+   Runs before the field's own handler, which would otherwise load the old exam. */
+(function(){
+  const box = document.getElementById('cfgTest');
+  let remote = null;   // null until Supabase has answered
+  async function loadCodes(){
+    if(!supabaseReady()) return;
+    try{
+      const { data } = await supa.from(SUPABASE_TABLE).select('test_code');
+      if(data) remote = data.map(r=>r.test_code);
+    }catch(e){}
+  }
+  loadCodes();
+  box.addEventListener('focus', loadCodes);
+  const norm = t => programmeId(t).replace(/\s+/g,' ').replace(/\d+/g, n=>String(Number(n)));
+  document.addEventListener('change', e=>{
+    if(e.target !== box || !box.value.trim() || norm(box.value) === norm(state.config.test)) return;
+    const codes = remote || Object.values(state.programmes || {}).map(r=>r.test);
+    const found = codes.find(c=>norm(c) === norm(box.value));
+    if(!found){
+      // Free code: drop any leftover copy of a deleted exam so it is not loaded again.
+      const old = (state.programmes || {})[programmeId(box.value)];
+      if(remote && old && old.syncedOnce){ delete state.programmes[programmeId(box.value)]; state.key = {}; state.keyForTest = ''; saveState(); }
+      return;
+    }
+    e.stopPropagation();
+    box.value = state.config.test || '';
+    alert(`Test code "${found}" is already used. Please enter a new test code.`);
+  }, true);
+})();
+</script>
 </body>
 </html>
