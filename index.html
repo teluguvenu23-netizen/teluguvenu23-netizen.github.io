@@ -2336,6 +2336,17 @@ function unpackKeyPayload(raw, fallbackProgramme){
   return { key: raw, config: fallbackProgramme ? { programme: fallbackProgramme } : null };
 }
 
+// Deletes a key row and then CHECKS that it is really gone. Supabase reports
+// no error when Row Level Security silently blocks a delete.
+async function deleteKeyRow(testCode){
+  const del = await supa.from(SUPABASE_TABLE).delete().eq('test_code', testCode);
+  if(del.error) return { error: del.error };
+  const chk = await supa.from(SUPABASE_TABLE).select('test_code').eq('test_code', testCode);
+  if(chk.error) return { error: chk.error };
+  if(chk.data && chk.data.length) return { error: { message: 'the row is still in the database (check the DELETE policy on answer_keys)' } };
+  return { error: null };
+}
+
 async function loadKeyFromSupabase(testCode){
   if(!supabaseReady() || !testCode) return null;
   try{
@@ -2657,7 +2668,7 @@ async function doDeleteSavedKey(){
   if(!confirm(`Permanently delete the saved key sheet for "${testCode}"? This removes it from Supabase and from this browser. This cannot be undone.`)) return;
   if(supabaseReady()){
     try{
-      const { error } = await supa.from(SUPABASE_TABLE).delete().eq('test_code', testCode);
+      const { error } = await deleteKeyRow(testCode);
       if(error){ setSupabaseStatus(`Could not delete "${testCode}" from Supabase: ${error.message}`, false); console.warn(error); return; }
     }catch(e){
       setSupabaseStatus(`Could not delete "${testCode}" from Supabase.`, false);
@@ -3790,7 +3801,7 @@ async function deleteProgrammeEverywhere(testCode){
   if(!confirm(`Permanently delete "${testCode}"? This removes its programme, answer key, roster and uploaded responses from Supabase and from this browser. This cannot be undone.`)) return;
   if(supabaseReady()){
     try{
-      const { error } = await supa.from(SUPABASE_TABLE).delete().eq('test_code', testCode);
+      const { error } = await deleteKeyRow(testCode);
       if(error){ setSupabaseStatus(`Could not delete "${testCode}" from Supabase: ${error.message}`, false); console.warn(error); return; }
     }catch(e){
       setSupabaseStatus(`Could not delete "${testCode}" from Supabase.`, false);
@@ -3851,7 +3862,7 @@ async function autoDeleteExpiredKeyProgrammes(){
   let removed = 0;
   for(const testCode of expired){
     try{
-      const { error } = await supa.from(SUPABASE_TABLE).delete().eq('test_code', testCode);
+      const { error } = await deleteKeyRow(testCode);
       if(error){ console.warn('Auto-cleanup: could not delete', testCode, error); continue; }
     }catch(e){ console.warn('Auto-cleanup: could not delete', testCode, e); continue; }
     logActivity('delete', `Auto-deleted an expired key sheet (${KEY_ENTRY_AUTO_DELETE_DAYS}+ days old)`);
